@@ -1,0 +1,1018 @@
+openapi: 3.0.3
+info:
+  title: Task Manager API
+  description: |
+    Multi-user todo backend. Every user only ever sees their own data - the server
+    takes the user id from the signed access token, never from the request body.
+
+    ## Quick start
+    1. `POST /api/auth/register` - create an account
+    2. `POST /api/auth/login` - get an access token (15 min) + a refresh cookie (14 days)
+    3. Call anything else with header `Authorization: Bearer <accessToken>`
+    4. When the token expires, `POST /api/auth/refresh` rotates both tokens
+
+    Deleting a task is a *soft* delete (it goes to the trash); use `/restore` or
+    `/purge` to bring it back or erase it forever.
+  contact:
+    name: Task Manager project
+  license:
+    name: MIT
+servers:
+  - url: http://localhost:8080
+    description: Local dev (plain HTTP; HTTPS in prod)
+tags:
+  - name: auth
+    description: Accounts and tokens
+  - name: tasks
+    description: The todo list itself
+  - name: projects
+    description: Colored folders for tasks (one per user)
+  - name: tags
+    description: Labels that live on tasks
+  - name: stats
+    description: Dashboard numbers
+  - name: actuator
+    description: Health probes for Docker/K8s
+security:
+  - bearerAuth: []
+paths:
+  /api/auth/register:
+    post:
+      tags: [auth]
+      summary: Create an account
+      description: Email uniqueness is case-insensitive. Password is stored only as a BCrypt hash.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Account created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Email already registered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/auth/login:
+    post:
+      tags: [auth]
+      summary: Log in
+      description: |
+        Returns the access token in the JSON body and sets the refresh cookie:
+        `refresh_token`, HttpOnly, Path=/api/auth, SameSite=Lax, 14 days.
+        Five failed attempts per email lock that email out for 15 minutes (429).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Tokens issued
+          headers:
+            Set-Cookie:
+              description: refresh_token cookie (HttpOnly, path-scoped, 14 days)
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Invalid email or password
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: Too many failed logins - try again later
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/auth/refresh:
+    post:
+      tags: [auth]
+      summary: Rotate tokens
+      description: |
+        The refresh cookie rides along automatically. Each refresh token works ONCE;
+        replaying an old one is treated as theft and revokes the whole family (401).
+      security:
+        - refreshCookie: []
+      responses:
+        '200':
+          description: New access token + new refresh cookie
+          headers:
+            Set-Cookie:
+              description: new refresh_token cookie
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401':
+          description: Missing / invalid / expired / reused refresh token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/auth/logout:
+    post:
+      tags: [auth]
+      summary: End the session
+      description: Revokes the whole refresh-token family and clears the cookie.
+      security:
+        - refreshCookie: []
+      responses:
+        '204':
+          description: Logged out
+        '401':
+          description: Missing refresh token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/auth/change-password:
+    patch:
+      tags: [auth]
+      summary: Change password
+      description: Requires the current password. Revokes every existing session (other refresh cookies stop working).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '204':
+          description: Password changed
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Current password incorrect, or no token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/auth/me:
+    get:
+      tags: [auth]
+      summary: Own profile
+      responses:
+        '200':
+          description: Your public profile (never the password hash)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/tasks:
+    get:
+      tags: [tasks]
+      summary: List tasks (search / filter / sort / page)
+      description: |
+        Trashed tasks are hidden unless `includeTrash=true`. All filters combine
+        with AND. `overdue=true` means: has a due date, it is already past (UTC),
+        and the task is not DONE.
+      parameters:
+        - name: q
+          in: query
+          description: Keyword in title / description / notes, case-insensitive
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/TaskStatus'
+        - name: priority
+          in: query
+          schema:
+            $ref: '#/components/schemas/Priority'
+        - name: projectId
+          in: query
+          description: Only tasks inside this folder (must be yours)
+          schema:
+            type: integer
+            format: int64
+        - name: tag
+          in: query
+          description: Tasks carrying this tag (case-insensitive)
+          schema:
+            type: string
+        - name: dueBefore
+          in: query
+          description: dueDate <= this date (inclusive)
+          schema:
+            type: string
+            format: date
+        - name: dueAfter
+          in: query
+          description: dueDate >= this date (inclusive)
+          schema:
+            type: string
+            format: date
+        - name: overdue
+          in: query
+          description: Only overdue, not-DONE tasks
+          schema:
+            type: boolean
+            default: false
+        - name: includeTrash
+          in: query
+          description: Include soft-deleted rows
+          schema:
+            type: boolean
+            default: false
+        - name: page
+          in: query
+          schema:
+            type: integer
+            format: int32
+            default: 0
+        - name: size
+          in: query
+          schema:
+            type: integer
+            format: int32
+            default: 20
+        - name: sort
+          in: query
+          description: 'field,asc|desc - e.g. dueDate,asc. Unknown field = 400'
+          schema:
+            type: string
+            default: createdAt,desc
+      responses:
+        '200':
+          description: One page of tasks
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [tasks]
+      summary: Create a task
+      description: |
+        Defaults applied: status=TODO, priority=MEDIUM, tags=[], displayOrder=0.
+        Creating with status=DONE stamps completedAt immediately. Tags are trimmed,
+        lowercased and de-duplicated.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTaskRequest'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: projectId is not one of your folders
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/tasks/trash:
+    get:
+      tags: [tasks]
+      summary: List trashed tasks
+      description: Same TaskPage shape; no filters on this endpoint (use includeTrash=true on /api/tasks for that).
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            format: int32
+            default: 0
+        - name: size
+          in: query
+          schema:
+            type: integer
+            format: int32
+            default: 20
+        - name: sort
+          in: query
+          schema:
+            type: string
+            default: createdAt,desc
+      responses:
+        '200':
+          description: Your trash
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/tasks/export.csv:
+    get:
+      tags: [tasks]
+      summary: Export all active tasks as CSV
+      description: |
+        RFC-4180 escaping: fields containing comma/quote/newline are quoted and
+        quotes doubled. Tags are joined with a single space. Trashed tasks excluded.
+      responses:
+        '200':
+          description: CSV file download
+          headers:
+            Content-Disposition:
+              description: attachment; filename="tasks.csv"
+              schema:
+                type: string
+          content:
+            text/csv:
+              schema:
+                type: string
+              example: |
+                id,title,status,priority,project,startDate,dueDate,notes,tags,createdAt
+                1,"Commas, ""quoted"" and more",TODO,MEDIUM,,,"2026-11-30",,work home,2026-11-17T02:01:01Z
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/tasks/bulk/complete:
+    post:
+      tags: [tasks]
+      summary: Mark many tasks DONE
+      description: Only ids that are yours and not trashed are counted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskIds'
+      responses:
+        '200':
+          description: How many were marked done
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/tasks/bulk/delete:
+    post:
+      tags: [tasks]
+      summary: Trash many tasks
+      description: Soft-delete; only ids that are yours and not already trashed are counted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskIds'
+      responses:
+        '200':
+          description: How many were trashed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/tasks/{id}:
+    get:
+      tags: [tasks]
+      summary: Read one task
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: The task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [tasks]
+      summary: Edit a task (partial)
+      description: |
+        Only the fields you send change; null/absent means "leave unchanged".
+        Moving into DONE stamps completedAt; moving out clears it.
+        `projectId` moves the task into that folder (must be yours); `0` removes it
+        from its folder.
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTaskRequest'
+      responses:
+        '200':
+          description: Updated task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [tasks]
+      summary: Trash a task (soft delete)
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '204':
+          description: Trashed
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/tasks/{id}/restore:
+    post:
+      tags: [tasks]
+      summary: Restore a trashed task
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: Back in the active list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Not in your trash
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/tasks/{id}/purge:
+    delete:
+      tags: [tasks]
+      summary: Delete forever
+      description: Only works on trashed tasks.
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '204':
+          description: Permanently deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Not in your trash
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/tags:
+    get:
+      tags: [tags]
+      summary: Your tag vocabulary
+      description: Distinct tags across your non-trashed tasks, lowercased and sorted.
+      responses:
+        '200':
+          description: Tag list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+              example: ["home", "urgent", "work"]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/projects:
+    get:
+      tags: [projects]
+      summary: List your folders
+      description: Each carries a live count of its non-trashed tasks.
+      responses:
+        '200':
+          description: Your projects
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProjectView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [projects]
+      summary: Create a folder
+      description: Name is unique per user, case-insensitive.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProjectRequest'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Duplicate name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/projects/{id}:
+    patch:
+      tags: [projects]
+      summary: Rename / recolor
+      description: null/absent fields stay unchanged.
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProjectRequest'
+      responses:
+        '200':
+          description: Updated folder
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Duplicate name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+    delete:
+      tags: [projects]
+      summary: Delete a folder
+      description: Member tasks survive - they are simply unassigned (projectId = null).
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '204':
+          description: Folder deleted; tasks unassigned
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/stats/overview:
+    get:
+      tags: [stats]
+      summary: Dashboard numbers
+      responses:
+        '200':
+          description: Counts for the current user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatsOverview'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/stats/series:
+    get:
+      tags: [stats]
+      summary: Completions per day
+      description: Zero-filled daily buckets for the last N days (UTC). Only tasks that entered DONE count.
+      parameters:
+        - name: days
+          in: query
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 90
+            default: 7
+      responses:
+        '200':
+          description: One bucket per day
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DayCount'
+        '400':
+          description: days outside 1..90
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /actuator/health:
+    get:
+      tags: [actuator]
+      summary: Liveness probe
+      security: []
+      responses:
+        '200':
+          description: UP when the app and DB are fine
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+              example:
+                status: UP
+components:
+  parameters:
+    TaskId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+    ProjectId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+  responses:
+    BadRequest:
+      description: Validation failed / bad JSON / bad enum / bad date / unknown sort field
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    Unauthorized:
+      description: Missing, invalid or expired token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    NotFound:
+      description: Missing, trashed when it should not be, or not yours
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+  schemas:
+    TaskStatus:
+      type: string
+      enum: [TODO, IN_PROGRESS, DONE]
+    Priority:
+      type: string
+      enum: [LOW, MEDIUM, HIGH, URGENT]
+    RegisterRequest:
+      type: object
+      required: [email, password, displayName]
+      properties:
+        email:
+          type: string
+          format: email
+          example: you@x.com
+        password:
+          type: string
+          minLength: 8
+          maxLength: 100
+          example: password123
+        displayName:
+          type: string
+          maxLength: 80
+          example: You
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+    ChangePasswordRequest:
+      type: object
+      required: [currentPassword, newPassword]
+      properties:
+        currentPassword:
+          type: string
+        newPassword:
+          type: string
+          minLength: 8
+          maxLength: 100
+    UserView:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        email:
+          type: string
+        displayName:
+          type: string
+    AuthResponse:
+      type: object
+      properties:
+        accessToken:
+          type: string
+        tokenType:
+          type: string
+          example: Bearer
+        expiresInSeconds:
+          type: integer
+          format: int64
+          example: 900
+    CreateTaskRequest:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 2000
+        status:
+          $ref: '#/components/schemas/TaskStatus'
+        priority:
+          $ref: '#/components/schemas/Priority'
+        startDate:
+          type: string
+          format: date
+        dueDate:
+          type: string
+          format: date
+        notes:
+          type: string
+          maxLength: 2000
+        projectId:
+          type: integer
+          format: int64
+        tags:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            maxLength: 30
+        displayOrder:
+          type: integer
+          format: int32
+    UpdateTaskRequest:
+      type: object
+      description: null / absent = leave unchanged
+      properties:
+        title:
+          type: string
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 2000
+        status:
+          $ref: '#/components/schemas/TaskStatus'
+        priority:
+          $ref: '#/components/schemas/Priority'
+        startDate:
+          type: string
+          format: date
+        dueDate:
+          type: string
+          format: date
+        notes:
+          type: string
+          maxLength: 2000
+        displayOrder:
+          type: integer
+          format: int32
+        tags:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            maxLength: 30
+        projectId:
+          type: integer
+          format: int64
+          description: Move the task into this folder (must be yours); use 0 to remove it from its folder
+    TaskView:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        title:
+          type: string
+        description:
+          type: string
+        status:
+          $ref: '#/components/schemas/TaskStatus'
+        priority:
+          $ref: '#/components/schemas/Priority'
+        startDate:
+          type: string
+          format: date
+        dueDate:
+          type: string
+          format: date
+        notes:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        projectId:
+          type: integer
+          format: int64
+          nullable: true
+        projectName:
+          type: string
+          nullable: true
+        displayOrder:
+          type: integer
+          format: int32
+        completedAt:
+          type: string
+          format: date-time
+          nullable: true
+        deletedAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    TaskPage:
+      type: object
+      properties:
+        content:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaskView'
+        page:
+          type: integer
+          format: int32
+        size:
+          type: integer
+          format: int32
+        totalElements:
+          type: integer
+          format: int64
+        totalPages:
+          type: integer
+          format: int32
+    TaskIds:
+      type: object
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          items:
+            type: integer
+            format: int64
+    BulkResult:
+      type: object
+      properties:
+        count:
+          type: integer
+          format: int64
+    CreateProjectRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          maxLength: 80
+          example: Work
+        color:
+          type: string
+          maxLength: 7
+          pattern: '^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$'
+          example: '#4f46e5'
+    UpdateProjectRequest:
+      type: object
+      description: null / absent = leave unchanged
+      properties:
+        name:
+          type: string
+          maxLength: 80
+        color:
+          type: string
+          maxLength: 7
+          pattern: '^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$'
+    ProjectView:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        color:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        taskCount:
+          type: integer
+          format: int64
+    StatsOverview:
+      type: object
+      properties:
+        active:
+          type: integer
+          format: int64
+          description: not trashed and not DONE
+        overdue:
+          type: integer
+          format: int64
+          description: not trashed, not DONE, due date before today (UTC)
+        doneThisWeek:
+          type: integer
+          format: int64
+          description: completedAt within the current UTC week
+        total:
+          type: integer
+          format: int64
+          description: not trashed
+        trashed:
+          type: integer
+          format: int64
+    DayCount:
+      type: object
+      properties:
+        date:
+          type: string
+          format: date
+        completed:
+          type: integer
+          format: int64
+    ApiError:
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        status:
+          type: integer
+          format: int32
+        error:
+          type: string
+        message:
+          type: string
+        path:
+          type: string
+        details:
+          type: array
+          items:
+            type: string
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: refresh_token

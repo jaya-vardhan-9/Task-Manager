@@ -1,0 +1,12 @@
+#backend
+/backend/target/
+
+
+### VS Code ###
+.vscode/
+
+### Postman workspace files (the portable collection lives in postman_collection.json) ###
+.postman/
+postman/
+Task Manager API/
+

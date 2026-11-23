@@ -1,0 +1,445 @@
+{
+  "info": {
+    "name": "Task Manager API",
+    "description": "Beginner-friendly walkthrough collection for the Task Manager backend.\n\nHOW TO USE:\n1. Make sure the app is running (./mvnw spring-boot:run).\n2. Run 'Register' once (it 409s on the second run - expected).\n3. Run 'Login' - it saves your access token automatically.\n4. Run anything else. 'Create task' and 'Create project' also save taskId / projectId for you.\n5. The refresh cookie is stored by Postman itself, so 'Refresh' and 'Logout' just work.\n\nVariables you never touch: baseUrl, accessToken, taskId, projectId.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      { "key": "token", "value": "{{accessToken}}", "type": "string" }
+    ]
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8080", "type": "string" },
+    { "key": "accessToken", "value": "", "type": "string" },
+    { "key": "taskId", "value": "", "type": "string" },
+    { "key": "projectId", "value": "", "type": "string" }
+  ],
+  "item": [
+    {
+      "name": "Auth",
+      "description": "Register once, then log in. Login saves the access token that every other request needs.",
+      "item": [
+        {
+          "name": "Register",
+          "request": {
+            "method": "POST",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"you@x.com\",\n  \"password\": \"password123\",\n  \"displayName\": \"You\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/api/auth/register",
+            "auth": { "type": "noauth" }
+          },
+          "response": []
+        },
+        {
+          "name": "Login",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 200\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "var json = pm.response.json();",
+                  "pm.test(\"Has access token\", function () {",
+                  "    pm.expect(json.accessToken).to.be.a(\"string\");",
+                  "});",
+                  "pm.environment.set(\"accessToken\", json.accessToken);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"you@x.com\",\n  \"password\": \"password123\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/api/auth/login",
+            "auth": { "type": "noauth" }
+          },
+          "response": []
+        },
+        {
+          "name": "Who am I",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/auth/me"
+          },
+          "response": []
+        },
+        {
+          "name": "Change password",
+          "request": {
+            "method": "PATCH",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"currentPassword\": \"password123\",\n  \"newPassword\": \"newPassword123\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/api/auth/change-password"
+          },
+          "response": []
+        },
+        {
+          "name": "Refresh tokens",
+          "description": "The refresh cookie is sent automatically by Postman. Works only once; the old cookie dies.",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/auth/refresh",
+            "auth": { "type": "noauth" }
+          },
+          "response": []
+        },
+        {
+          "name": "Logout",
+          "description": "Revokes the whole refresh family and clears the cookie.",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/auth/logout",
+            "auth": { "type": "noauth" }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Tasks",
+      "description": "The main feature. DELETE = trash; /restore brings it back; /purge erases forever. PATCH can also move a task between folders (projectId; 0 = no folder).",
+      "item": [
+        {
+          "name": "Create task",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 201\", function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "var json = pm.response.json();",
+                  "pm.environment.set(\"taskId\", json.id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Write report\",\n  \"description\": \"Q3 numbers\",\n  \"priority\": \"HIGH\",\n  \"dueDate\": \"2026-11-30\",\n  \"projectId\": {{projectId}},\n  \"tags\": [\"work\", \"urgent\"]\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/api/tasks"
+          },
+          "response": []
+        },
+        {
+          "name": "List tasks",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/tasks"
+          },
+          "response": []
+        },
+        {
+          "name": "List tasks - filtered / sorted / paged",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/tasks?status=TODO&overdue=false&sort=dueDate,asc&page=0&size=5",
+              "host": [ "{{baseUrl}}" ],
+              "path": [ "api", "tasks" ],
+              "query": [
+                { "key": "status", "value": "TODO" },
+                { "key": "overdue", "value": "false" },
+                { "key": "sort", "value": "dueDate,asc" },
+                { "key": "page", "value": "0" },
+                { "key": "size", "value": "5" }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Search keyword",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/tasks?q=report",
+              "host": [ "{{baseUrl}}" ],
+              "path": [ "api", "tasks" ],
+              "query": [ { "key": "q", "value": "report" } ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Overdue only",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/tasks?overdue=true",
+              "host": [ "{{baseUrl}}" ],
+              "path": [ "api", "tasks" ],
+              "query": [ { "key": "overdue", "value": "true" } ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Get one task",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/tasks/{{taskId}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Edit task (PATCH)",
+          "description": "Only the fields you send change; null/absent = leave unchanged.",
+          "request": {
+            "method": "PATCH",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Write quarterly report\",\n  \"status\": \"IN_PROGRESS\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/api/tasks/{{taskId}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Mark task DONE",
+          "request": {
+            "method": "PATCH",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"DONE\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/api/tasks/{{taskId}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Move task to folder",
+          "description": "projectId must be one of YOUR folders; 0 takes the task out of its folder.",
+          "request": {
+            "method": "PATCH",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"projectId\": {{projectId}}\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/api/tasks/{{taskId}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Delete task (trash)",
+          "request": {
+            "method": "DELETE",
+            "url": "{{baseUrl}}/api/tasks/{{taskId}}"
+          },
+          "response": []
+        },
+        {
+          "name": "List trash",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/tasks/trash"
+          },
+          "response": []
+        },
+        {
+          "name": "Restore from trash",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/tasks/{{taskId}}/restore"
+          },
+          "response": []
+        },
+        {
+          "name": "Purge forever",
+          "description": "Only works while the task is in the trash.",
+          "request": {
+            "method": "DELETE",
+            "url": "{{baseUrl}}/api/tasks/{{taskId}}/purge"
+          },
+          "response": []
+        },
+        {
+          "name": "Bulk complete",
+          "request": {
+            "method": "POST",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"ids\": [1, 2, 3]\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/api/tasks/bulk/complete"
+          },
+          "response": []
+        },
+        {
+          "name": "Bulk delete (trash)",
+          "request": {
+            "method": "POST",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"ids\": [1, 2, 3]\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/api/tasks/bulk/delete"
+          },
+          "response": []
+        },
+        {
+          "name": "Export CSV",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/tasks/export.csv"
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Projects (folders)",
+      "description": "Run 'Create project' first - it saves projectId for the task create / edit requests.",
+      "item": [
+        {
+          "name": "Create project",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 201\", function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "var json = pm.response.json();",
+                  "pm.environment.set(\"projectId\", json.id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Work\",\n  \"color\": \"#4f46e5\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/api/projects"
+          },
+          "response": []
+        },
+        {
+          "name": "List projects",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/projects"
+          },
+          "response": []
+        },
+        {
+          "name": "Edit project (PATCH)",
+          "request": {
+            "method": "PATCH",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"color\": \"#ff0000\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/api/projects/{{projectId}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Delete project",
+          "description": "Tasks inside are NOT deleted - they become folder-less.",
+          "request": {
+            "method": "DELETE",
+            "url": "{{baseUrl}}/api/projects/{{projectId}}"
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Tags",
+      "item": [
+        {
+          "name": "List my tags",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/tags"
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Stats",
+      "item": [
+        {
+          "name": "Overview",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/stats/overview"
+          },
+          "response": []
+        },
+        {
+          "name": "Daily series (7 days)",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/stats/series?days=7",
+              "host": [ "{{baseUrl}}" ],
+              "path": [ "api", "stats", "series" ],
+              "query": [ { "key": "days", "value": "7" } ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Actuator",
+      "item": [
+        {
+          "name": "Health",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/actuator/health",
+            "auth": { "type": "noauth" }
+          },
+          "response": []
+        }
+      ]
+    }
+  ]
+}
