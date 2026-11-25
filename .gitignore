@@ -1,6 +1,10 @@
 #backend
 /backend/target/
 
+# Local environment variables (never commit)
+*.env
+.env.local
+.env.*.local
 
 ### VS Code ###
 .vscode/
