@@ -504,10 +504,23 @@ that gap.
 
 ---
 
-## 12. Frontend plan (screens → the APIs they call)
+## 12. Frontend implementation (the React app)
 
-The back-end is done; the React app is just a friendly face over these URLs.
-One screen per job:
+The front-end is a React + TypeScript SPA built with Vite. It lives in the `frontend/`
+directory and consumes the Spring Boot API on `http://localhost:8080`.
+
+### Stack & conventions
+
+- **UI**: Vite + React 18 + TypeScript (strict mode), Tailwind CSS (light/dark),
+  Recharts for stats, Lucide icons
+- **Routing**: React Router v6 (routes: `/`, `/login`, `/register`, `/projects`, `/settings`)
+- **Data**: TanStack React Query (data fetching, caching, pagination), Context API
+  (auth state)
+- **HTTP**: Axios with interceptors for Bearer token injection and auto-refresh on 401
+
+> The full implementation plan is in `.claude/plans/now-we-should-start-eager-magpie.md`.
+
+### The screens (Phase 1)
 
 | Screen | What the user does | API calls |
 |---|---|---|
@@ -516,10 +529,10 @@ One screen per job:
 | Task list (main) | search, filter (incl. overdue), sort, page, bulk-select, CSV export | `GET /api/tasks…`, `POST /api/tasks/bulk/complete`, `POST /api/tasks/bulk/delete`, `GET /api/tasks/export.csv` |
 | Task editor (modal) | create / edit a task | `POST /api/tasks`, `PATCH /api/tasks/{id}` |
 | Trash | restore or permanently delete | `GET /api/tasks/trash`, `POST …/restore`, `DELETE …/purge` |
-| Projects (sidebar or page) | manage colored folders | `GET/POST/PATCH/DELETE /api/projects` |
+| Projects page | manage colored folders | `GET /api/projects`, `POST /api/projects`, `PATCH /api/projects/{id}`, `DELETE /api/projects/{id}` |
 | Settings | change password, log out | `PATCH /api/auth/change-password`, `POST /api/auth/logout` |
 
-How the pieces talk to each other:
+### How the pieces talk to each other
 
 1. Vite dev server on :5173 proxies `/api` → :8080 (CORS already allows exactly this origin).
 2. On login, keep the access token **in memory only** (React state/context — never
@@ -529,6 +542,18 @@ How the pieces talk to each other:
 4. Small UX notes: folder colors → colored chips; tags → pills from `GET /api/tags`;
    dashboard → 5 stat cards + a tiny bar chart from `/series`; "overdue" filter →
    `?overdue=true`.
+
+### Out-of-box features added in Phase 1
+
+- Dark mode toggle (localStorage persists the choice)
+- Quick-complete (double-click a task row or press `Space` to toggle DONE)
+- Due date inline editing (enter `2026-12-25` directly in the date field)
+- Keyboard shortcuts: `Ctrl/Cmd + K` to focus search, `N` to create new task
+- Bulk-select with `Shift + click` for range selection
+- Columns reorderable via drag (displayOrder field)
+- Projects sidebar (collapsible) with live task counts
+- Trash with batch restore/purge
+- Settings modal with password change (validates current, 8+ char requirement)
 
 ---
 
@@ -558,3 +583,351 @@ generated/verified against the real controllers):
 **Roadmap:** tests hardening → React+TS frontend (Vite on :5173) → `git init` →
 Docker → free-tier cloud → later k3s, CI/CD, v2 features (subtasks, recurrence,
 reminders).
+
+---
+
+## Frontend technical reference
+
+### Project structure
+
+```
+frontend/
+├── src/
+│   ├── api/           # Axios instance (authInterceptor.ts) + typed hooks
+│   ├── auth/          # useLogin, useRegister, useRefresh, useLogout hooks
+│   ├── components/    # Shared: Button, Card, Checkbox, Dialog, Loading, ModeToggle
+│   ├── contexts/      # AuthContext (state, login, logout, refresh, isAuthenticated)
+│   ├── layout/        # AppShell (sidebar + header), ProtectedRoute
+│   ├── pages/         # Dashboard, Login, Register, Projects, Settings, Tasks, Trash
+│   ├── types/         # Task, Project, Stats, DTO interfaces (from backend)
+│   └── index.css     # Tailwind base + dark mode classes
+├── vite.config.ts     # Proxy `/api` → `http://localhost:8080`
+└── postcss.config.js  # Tailwind + autoprefixer
+```
+
+### Data types (TypeScript interfaces)
+
+All types mirror the backend DTOs exactly:
+
+```typescript
+interface Task {
+  id: number;
+  title: string;
+  description?: string;
+  status: 'TODO' | 'IN_PROGRESS' | 'DONE';
+  priority: 'LOW' | 'MEDIUM' | 'HIGH' | 'URGENT';
+  startDate?: string;   // ISO date (YYYY-MM-DD)
+  dueDate?: string;
+  notes?: string;
+  tags: string[];
+  projectId?: number;
+  projectName?: string;
+  displayOrder: number;
+  completedAt?: string;
+  deletedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface Project {
+  id: number;
+  name: string;
+  color: string;  // hex like '#4f46e5'
+  createdAt: string;
+  taskCount: number;  // only on list endpoints
+}
+
+interface Stats {
+  active: number;
+  overdue: number;
+  doneThisWeek: number;
+  total: number;
+  trashed: number;
+}
+
+interface AuthResponse {
+  accessToken: string;
+  tokenType: 'Bearer';
+  expiresInSeconds: number;  // always 900 (15 min)
+}
+```
+
+### Axios setup (`src/api/axios.ts`)
+
+```typescript
+const api = axios.create({ baseURL: '/api' });
+
+// Inject Bearer token from auth context on every request
+api.interceptors.request.use((config) => {
+  const token = authContext.accessToken;
+  if (token) config.headers.Authorization = `Bearer ${token}`;
+  return config;
+});
+
+// On 401, try refresh once, then retry original request
+let isRefreshing = false;
+let pendingRequests: ((token: string) => void)[] = [];
+
+api.interceptors.response.use(
+  (res) => res,
+  async (err) => {
+    if (err.response?.status !== 401) return Promise.reject(err);
+    if (!isRefreshing) {
+      isRefreshing = true;
+      const { accessToken, refreshToken } = await authContext.refresh();
+      isRefreshing = false;
+      pendingRequests.forEach(cb => cb(accessToken));
+      pendingRequests = [];
+    }
+    return new Promise((resolve) => {
+      pendingRequests.push((token) => {
+        err.config.headers.Authorization = `Bearer ${token}`;
+        resolve(axios(err.config));
+      });
+    });
+  }
+);
+```
+
+### AuthContext (`src/context/AuthContext.tsx`)
+
+- **State**: `accessToken`, `user`, `isLoading`
+- **Functions**: `login(credentials)`, `register(data)`, `logout()`, `refresh()`
+- **Storage**: Access token stored in React state only (never localStorage)
+- **Initialization**: On app load, call `refresh()` if a refresh token cookie exists
+
+### React Query hooks
+
+```typescript
+// src/tasks/queries.ts
+export const useTasks = (query: TaskQuery) => useQuery(['tasks', query], () =>
+  api.get('/tasks', { params: query }).then(r => r.data)
+);
+
+export const useCreateTask = () => useMutation(api.post, {
+  onSuccess: () => queryClient.invalidateQueries(['tasks'])
+});
+
+export const useToggleComplete = (id: number) => useMutation(
+  () => api.patch(`/tasks/${id}`, { status: 'DONE' }),
+  { onSuccess: () => queryClient.invalidateQueries(['tasks']) }
+);
+```
+
+### ProtectedRoute component
+
+```tsx
+export function ProtectedRoute({ children }: { children: JSX.Element }) {
+  const { isAuthenticated, isLoading } = useAuth();
+  if (isLoading) return <Loading />;
+  return isAuthenticated ? children : <Navigate to="/login" />;
+}
+```
+
+### Tailwind dark mode
+
+Configure `vite.config.ts`:
+
+```js
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+  base: '/',
+  server: {
+    port: 5173,
+    proxy: {
+      '/api': { target: 'http://localhost:8080', secure: false, changeOrigin: true }
+    }
+  }
+});
+```
+
+`tailwind.config.cjs`:
+
+```js
+module.exports = {
+  darkMode: 'class',
+  content: ['./index.html', './src/**/*.{ts,tsx}'],
+  theme: { extend: {} },
+  plugins: []
+};
+```
+
+### Running the frontend
+
+```bash
+cd frontend
+npm install
+npm run dev      # http://localhost:5173
+npm run build    # production build
+npm run preview  # preview build locally
+```
+
+### Error handling
+
+- 401 → auto-refresh (see axios interceptor)
+- 403/404 → show error toast, don't redirect (we hide existence for 404)
+- Validation errors → `details` array displayed inline next to fields
+- Network errors → "could not reach server" banner with retry button
+
+### Testing the frontend
+
+1. Run the backend: `./mvnw spring-boot:run`
+2. Run the frontend: `npm run dev`
+3. Open browser DevTools → Network tab → verify Bearer header on requests
+4. Manually test: register → login → create task → set due date → complete → trash → restore → CSV export
+
+---
+
+## Appendix: Environment variables
+
+### Backend (`.env` at project root or `backend/`)
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `SPRING_DATASOURCE_URL` | yes | — | JDBC URL to PostgreSQL |
+| `SPRING_DATASOURCE_USERNAME` | yes | — | DB user |
+| `SPRING_DATASOURCE_PASSWORD` | yes | — | DB password |
+| `APP_JWT_SECRET` | yes | — | ≥32-byte secret for signing JWTs |
+| `APP_JWT_ACCESS_TOKEN_TTL` | no | `15m` | Access token lifetime |
+| `APP_JWT_REFRESH_TOKEN_TTL` | no | `14d` | Refresh token lifetime |
+| `APP_AUTH_REFRESH_COOKIE_SECURE` | no | `false` | If `true`, cookie is HTTPS-only |
+
+### Frontend (`.env` in project root)
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `VITE_API_PROXY` | no | `http://localhost:8080` | Backend URL for dev proxy |
+
+The frontend reads `.env` only for Vite build-time variables (prefixed `VITE_`).
+
+---
+
+## Frontend API reference (mirror of backend)
+
+All endpoints under `http://localhost:8080`. 🔒 = needs `Authorization: Bearer <token>`.
+
+| Endpoint | In plain words |
+|---|---|
+| `POST /api/auth/register` | Make an account. Needs new email + password ≥8 + display name. |
+| `POST /api/auth/login` | Exchange password for access token + refresh cookie. |
+| `POST /api/auth/refresh` | Trade the (cookie) refresh token for a fresh pair. |
+| `POST /api/auth/logout` | Burn the whole refresh family; clears cookie. |
+| `PATCH /api/auth/change-password` 🔒 | Change it; must give the current one; logs out other sessions. |
+| `GET /api/auth/me` 🔒 | Your own profile. |
+| `GET /api/tasks` 🔒 | Your active tasks, with search/filters (incl. `overdue`)/sort/paging. |
+| `POST /api/tasks` 🔒 | Create a task (`title` required; defaults applied; optional `displayOrder`). |
+| `GET /api/tasks/{id}` 🔒 | Read one of yours. |
+| `PATCH /api/tasks/{id}` 🔒 | Edit fields you send; nothing else changes. `projectId` moves folders (0 = none). |
+| `DELETE /api/tasks/{id}` 🔒 | Move to trash. |
+| `POST /api/tasks/{id}/restore` 🔒 | Bring back from trash. |
+| `DELETE /api/tasks/{id}/purge` 🔒 | Delete forever. |
+| `GET /api/tasks/trash` 🔒 | List your trash. |
+| `GET /api/tasks/export.csv` 🔒 | Download all active tasks as CSV. |
+| `POST /api/tasks/bulk/complete` 🔒 | Mark many DONE at once. |
+| `POST /api/tasks/bulk/delete` 🔒 | Trash many at once. |
+| `GET /api/tags` 🔒 | Every distinct tag you use. |
+| `POST /api/projects` 🔒 | New folder (name + optional hex color). |
+| `GET /api/projects` 🔒 | Your folders + how many active tasks each holds. |
+| `PATCH /api/projects/{id}` 🔒 | Rename / recolor. |
+| `DELETE /api/projects/{id}` 🔒 | Delete folder; its tasks keep living, just unassigned. |
+| `GET /api/stats/overview` 🔒 | Dashboard numbers (active/overdue/done-this-week/total/trashed). |
+| `GET /api/stats/series?days=N` 🔒 | Completions per day, last N days (1–90). |
+| `GET /actuator/health` | `{"status":"UP"}` — public, for probes. |
+
+### Request/response examples
+
+**Login request:**
+```json
+{ "email": "you@example.com", "password": "password123" }
+```
+
+**Login response:**
+```json
+{
+  "accessToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
+  "tokenType": "Bearer",
+  "expiresInSeconds": 900,
+  "refreshToken": "uuid-token-in-cookie"  // HttpOnly cookie, not in body
+}
+```
+
+**Create task request:**
+```json
+{
+  "title": "Write report",
+  "description": "Q4 summary for investors",
+  "projectId": 1,
+  "priority": "HIGH",
+  "dueDate": "2026-11-30",
+  "tags": ["work", "urgent"],
+  "displayOrder": 0
+}
+```
+
+**Task response:**
+```json
+{
+  "id": 1,
+  "title": "Write report",
+  "description": "Q4 summary for investors",
+  "status": "TODO",
+  "priority": "HIGH",
+  "startDate": null,
+  "dueDate": "2026-11-30",
+  "notes": null,
+  "tags": ["urgent", "work"],
+  "projectId": 1,
+  "projectName": "Work",
+  "displayOrder": 0,
+  "completedAt": null,
+  "deletedAt": null,
+  "createdAt": "2026-11-27T12:00:00Z",
+  "updatedAt": "2026-11-27T12:00:00Z"
+}
+```
+
+### Query parameters for GET /api/tasks
+
+| Param | Type | Effect |
+|---|---|---|
+| `q` | string | Full-text search in title/description/notes |
+| `status` | `TODO` \| `IN_PROGRESS` \| `DONE` | Exact status filter |
+| `priority` | `LOW` \| `MEDIUM` \| `HIGH` \| `URGENT` | Exact priority filter |
+| `projectId` | number | Folder filter (0 = no folder) |
+| `tag` | string | Tag filter |
+| `dueBefore` | ISO date | Tasks due on/before this date |
+| `dueAfter` | ISO date | Tasks due on/after this date |
+| `overdue` | boolean | Only overdue (due < today, not DONE) |
+| `includeTrash` | boolean | Include trashed tasks (default: false) |
+| `page` | number | Page index (0-based) |
+| `size` | number | Page size (default: 20) |
+| `sort` | `field,direction` | Sort by field, `asc` or `desc` (e.g., `dueDate,asc`) |
+
+---
+
+## Frontend troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Blank page on load | TypeScript error in build | Check console, run `npm run dev` |
+| 401 on every request | Access token undefined | Check AuthContext state, ensure login completed |
+| Auto-refresh not working | 401 interceptor not firing | Verify Axios instance is used, check Network tab |
+| Dark mode not persisting | localStorage unavailable | Check browser settings, verify `document.documentElement` class |
+| Tailwind styles not applying | Purge config wrong | Restart dev server, check `tailwind.config.cjs` |
+| Proxy not working | Vite config wrong | Verify `server.proxy` in `vite.config.ts` |
+| Tags not showing in dropdown | `GET /api/tags` returning empty | Ensure at least one non-trashed task has tags |
+
+---
+
+## Roadmap & known limits
+
+- **v1 complete**: Auth, Tasks, Projects, Stats, Trash, Settings, CSV export
+- **v1.1** (next): Subtasks, recurrence, reminders, drag-and-drop reordering
+- **Production prep**: HTTPS setup, rate-limiting headers, CI/CD pipeline
+- **Known limits**: No task templates, no recurring tasks, no notifications, no shared projects
+
+---
+
+## License
+
+MIT — feel free to fork and modify.
